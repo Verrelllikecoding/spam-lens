@@ -78,7 +78,10 @@ ROOT = Path(__file__).resolve().parent
 MODELS = ROOT / "models"
 RESULTS = ROOT / "results"
 REPO_URL = "https://github.com/Verrelllikecoding/spam-lens"
-HF_MODEL_ID = None  # optional Hugging Face Hub id for DistilBERT when models/distilbert is absent
+# Hugging Face model repo that holds the transformer folders (distilbert/, roberta_setfit/, flan_t5/).
+# Used when a folder is missing locally, e.g. on Streamlit Community Cloud. A private repo needs HF_TOKEN
+# as an environment variable or a Streamlit secret.
+HF_MODEL_REPO = os.environ.get("SPAMLENS_MODEL_REPO", "CVerrell/spamlens-models")
 
 DEFAULT_MODEL = "distilbert"
 MAX_CHARS = 1000
@@ -254,11 +257,7 @@ class RawScorer:
 
         self.torch = torch
         _torch_threads(torch)
-        local = MODELS / name
-        hub_id = HF_MODEL_ID if name == "distilbert" else None
-        location = str(local) if (local / "config.json").exists() else hub_id
-        if not location:
-            raise FileNotFoundError(f"{name} weights are absent")
+        location = str(MODELS / name)
         self.tokenizer = AutoTokenizer.from_pretrained(location)
         self.model = AutoModelForSequenceClassification.from_pretrained(location).to("cpu").eval()
 
@@ -287,8 +286,6 @@ class SetFitScorer:
 
     def __init__(self):
         location = MODELS / "roberta_setfit"
-        if not (location / "model_head.pkl").exists():
-            raise FileNotFoundError("roberta_setfit weights are absent")
         import torch
         from setfit import SetFitModel
 
@@ -304,7 +301,34 @@ class SetFitScorer:
         return logit(np.clip(spam.astype(float), 1e-6, 1 - 1e-6))
 
 
+WEIGHT_MARKERS = {"distilbert": "config.json", "flan_t5": "config.json", "roberta_setfit": "model_head.pkl"}
+
+
+def hf_token() -> str | None:
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        return token
+    try:
+        return st.secrets.get("HF_TOKEN")
+    except Exception:  # no secrets.toml when running locally
+        return None
+
+
+def ensure_weights(name: str) -> None:
+    """Download a transformer folder from HF_MODEL_REPO into models/ when it is not on disk."""
+    if name not in WEIGHT_MARKERS or (MODELS / name / WEIGHT_MARKERS[name]).exists():
+        return
+    if not HF_MODEL_REPO:
+        raise FileNotFoundError(f"{name} weights are absent")
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(HF_MODEL_REPO, allow_patterns=[f"{name}/*"], local_dir=MODELS, token=hf_token())
+    if not (MODELS / name / WEIGHT_MARKERS[name]).exists():
+        raise FileNotFoundError(f"{name} weights are absent from {HF_MODEL_REPO}")
+
+
 def make_scorer(name: str):
+    ensure_weights(name)
     return SetFitScorer() if name == "roberta_setfit" else RawScorer(name)
 
 
